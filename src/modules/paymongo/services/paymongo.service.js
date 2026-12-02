@@ -1,11 +1,21 @@
 const logger = require("../../../utils/logger");
 
 const PAYMONGO_BASE_URL = process.env.PAYMONGO_BASE_URL || "https://api.paymongo.com/v1";
-const PAYMONGO_SECRET_KEY = process.env.PAYMONGO_SECRET_KEY || "";
-const PAYMONGO_PUBLIC_KEY = process.env.PAYMONGO_PUBLIC_KEY || "";
+
+function getSecretKey() {
+  return (process.env.PAYMONGO_SECRET_KEY || "").trim();
+}
+
+function getPublicKey() {
+  return (process.env.PAYMONGO_PUBLIC_KEY || "").trim();
+}
 
 function getAuthHeader() {
-  const token = Buffer.from(`${PAYMONGO_SECRET_KEY}:`).toString("base64");
+  const secretKey = getSecretKey();
+  if (!secretKey) {
+    throw new Error("PAYMONGO_SECRET_KEY is not configured.");
+  }
+  const token = Buffer.from(`${secretKey}:`).toString("base64");
   return `Basic ${token}`;
 }
 
@@ -96,21 +106,46 @@ async function createCheckoutSession({
       };
     }
 
-    const response = await fetch(`${PAYMONGO_BASE_URL}/checkout_sessions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: getAuthHeader(),
-      },
-      body: JSON.stringify(payload),
-    });
+    const requestCheckout = async (methodTypes) => {
+      payload.data.attributes.payment_method_types = methodTypes;
+      const resp = await fetch(`${PAYMONGO_BASE_URL}/checkout_sessions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: getAuthHeader(),
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = await resp.json();
+      return { resp, json };
+    };
 
-    const data = await response.json();
+    let { resp: response, json: data } = await requestCheckout([
+      "gcash",
+      "paymaya",
+      "card",
+      "qrph",
+      "grab_pay",
+      "dob",
+    ]);
+
+    // If account does not have all payment methods enabled (e.g. dob/qrph), retry with core methods
+    if ((!response.ok || data.errors) && response.status === 400) {
+      logger.warn("PayMongo checkout session 400 with full method list, retrying with core methods", {
+        errors: data.errors,
+      });
+      ({ resp: response, json: data } = await requestCheckout([
+        "gcash",
+        "paymaya",
+        "card",
+        "grab_pay",
+      ]));
+    }
 
     if (!response.ok || data.errors) {
       const errDetail = data.errors?.[0]?.detail || "Failed to create PayMongo checkout session.";
-      logger.error("PayMongo Checkout Session Error", { errors: data.errors });
+      logger.error("PayMongo Checkout Session Error", { status: response.status, errors: data.errors });
       throw new Error(errDetail);
     }
 
@@ -231,5 +266,7 @@ module.exports = {
   createCheckoutSession,
   getCheckoutSessionStatus,
   createPaymentLink,
-  PAYMONGO_PUBLIC_KEY,
+  get PAYMONGO_PUBLIC_KEY() {
+    return getPublicKey();
+  },
 };
