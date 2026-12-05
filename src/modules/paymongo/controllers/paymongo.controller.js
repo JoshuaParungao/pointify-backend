@@ -24,6 +24,22 @@ async function resolveWebhookBranchId(preferredBranchId = null) {
   }
 }
 
+function formatFriendlyPaymentMethod(method) {
+  const key = String(method || "PAYMONGO").toUpperCase();
+  const labels = {
+    GCASH: "GCash",
+    PAYMAYA: "Maya",
+    MAYA: "Maya",
+    CARD: "Credit/Debit Card",
+    QRPH: "QR Ph",
+    GRAB_PAY: "GrabPay",
+    DOB: "Online Banking",
+    BANK_TRANSFER: "Bank Transfer",
+    PAYMONGO: "PayMongo",
+  };
+  return labels[key] || key;
+}
+
 /**
  * POST /api/v1/payments/paymongo/checkout-session
  */
@@ -140,7 +156,7 @@ const getPaymentStatus = async (req, res, next) => {
         action: "PAYMONGO_PAYMENT_VERIFIED",
         entityType: "PayMongoPayment",
         entityId: sessionId,
-        description: `Verified PayMongo checkout payment — ₱${Number(paidAmount).toLocaleString("en-PH", { minimumFractionDigits: 2 })} via ${statusData.paymentMethod || "PAYMONGO"} (Session: ${sessionId})`,
+        description: `PayMongo payment verified: ₱${Number(paidAmount).toLocaleString("en-PH", { minimumFractionDigits: 2 })} paid via ${formatFriendlyPaymentMethod(statusData.paymentMethod)}.`,
         metadata: {
           sessionId,
           status: statusData.status,
@@ -425,17 +441,30 @@ const handleWebhook = async (req, res, next) => {
     const metaBranchId = eventDataAttrs?.metadata?.branchId || ctx.branchId || null;
     const resolvedBranchId = await resolveWebhookBranchId(metaBranchId);
 
+    const friendlyMethod = formatFriendlyPaymentMethod(sourceInfo);
+    const formattedAmount =
+      amountPhp > 0
+        ? `₱${amountPhp.toLocaleString("en-PH", { minimumFractionDigits: 2 })}`
+        : null;
+
+    let friendlyDescription = `PayMongo payment update received via ${friendlyMethod}.`;
+    if (isPaidEvent) {
+      friendlyDescription = formattedAmount
+        ? `PayMongo payment confirmed: ${formattedAmount} received via ${friendlyMethod}.`
+        : `PayMongo payment confirmed via ${friendlyMethod}.`;
+    } else if (eventType === "payment.failed") {
+      friendlyDescription = formattedAmount
+        ? `PayMongo payment attempt failed for ${formattedAmount} via ${friendlyMethod}.`
+        : `PayMongo payment attempt failed via ${friendlyMethod}.`;
+    }
+
     const auditEntry = await createAuditLog({
       actor: null,
       branchId: resolvedBranchId,
       action: isPaidEvent ? "PAYMONGO_WEBHOOK_PAID" : "PAYMONGO_WEBHOOK_RECEIVED",
       entityType: "PayMongoWebhook",
       entityId: event.id || sessionId || null,
-      description: `Received PayMongo webhook (${eventType})${
-        amountPhp > 0
-          ? ` — ₱${amountPhp.toLocaleString("en-PH", { minimumFractionDigits: 2 })}`
-          : ""
-      } via ${String(sourceInfo).toUpperCase()}${sessionId ? ` [Session: ${sessionId}]` : ""}`,
+      description: friendlyDescription,
       metadata: {
         eventId: event.id || null,
         eventType,
