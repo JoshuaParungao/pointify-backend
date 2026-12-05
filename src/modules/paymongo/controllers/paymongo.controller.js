@@ -8,7 +8,7 @@ const { createAuditLog } = require("../../../utils/auditLogger");
  */
 const simulatedSessions = new Map();
 const sessionBranchContext = new Map();
-const recordedVerifiedSessions = new Set();
+const recordedWebhookEventIds = new Set();
 
 async function resolveWebhookBranchId(preferredBranchId = null) {
   if (preferredBranchId) return preferredBranchId;
@@ -143,34 +143,6 @@ const getPaymentStatus = async (req, res, next) => {
     }
 
     const statusData = await paymongoService.getCheckoutSessionStatus(sessionId);
-
-    if (statusData?.isPaid && !recordedVerifiedSessions.has(sessionId)) {
-      recordedVerifiedSessions.add(sessionId);
-      const ctx = sessionBranchContext.get(sessionId) || {};
-      const branchId = await resolveWebhookBranchId(ctx.branchId || req.user?.branchId || null);
-      const paidAmount = statusData.payments?.[0]?.amount || ctx.amount || 0;
-
-      await createAuditLog({
-        actor: req.user || null,
-        branchId,
-        action: "PAYMONGO_PAYMENT_VERIFIED",
-        entityType: "PayMongoPayment",
-        entityId: sessionId,
-        description: `PayMongo payment verified: ₱${Number(paidAmount).toLocaleString("en-PH", { minimumFractionDigits: 2 })} paid via ${formatFriendlyPaymentMethod(statusData.paymentMethod)}.`,
-        metadata: {
-          sessionId,
-          status: statusData.status,
-          paymentMethod: statusData.paymentMethod,
-          amount: paidAmount,
-          currency: "PHP",
-          payments: statusData.payments || [],
-          verifiedVia: "PAYMONGO_API_STATUS",
-          verifiedAt: new Date().toISOString(),
-        },
-        ipAddress: req.ip || null,
-        userAgent: req.headers["user-agent"] || null,
-      });
-    }
 
     return res.status(200).json({
       success: true,
@@ -436,58 +408,67 @@ const handleWebhook = async (req, res, next) => {
       });
     }
 
-    // Persist webhook evidence to AuditLog so it appears in POSynctify Audit Logs UI
-    const ctx = (sessionId && sessionBranchContext.get(sessionId)) || {};
-    const metaBranchId = eventDataAttrs?.metadata?.branchId || ctx.branchId || null;
-    const resolvedBranchId = await resolveWebhookBranchId(metaBranchId);
+    // PayMongo fires both payment.paid and checkout_session.payment.paid for the same checkout;
+    // persist only the primary event (skip redundant payment.paid and duplicate event IDs) to avoid double audit rows.
+    const isRedundantPaymentPaid = eventType === "payment.paid";
+    const isDuplicateEvent = Boolean(event.id && recordedWebhookEventIds.has(event.id));
+    let auditEntry = null;
 
-    const friendlyMethod = formatFriendlyPaymentMethod(sourceInfo);
-    const formattedAmount =
-      amountPhp > 0
-        ? `₱${amountPhp.toLocaleString("en-PH", { minimumFractionDigits: 2 })}`
-        : null;
+    if (!isRedundantPaymentPaid && !isDuplicateEvent) {
+      if (event.id) recordedWebhookEventIds.add(event.id);
 
-    let friendlyDescription = `PayMongo payment update received via ${friendlyMethod}.`;
-    if (isPaidEvent) {
-      friendlyDescription = formattedAmount
-        ? `PayMongo payment confirmed: ${formattedAmount} received via ${friendlyMethod}.`
-        : `PayMongo payment confirmed via ${friendlyMethod}.`;
-    } else if (eventType === "payment.failed") {
-      friendlyDescription = formattedAmount
-        ? `PayMongo payment attempt failed for ${formattedAmount} via ${friendlyMethod}.`
-        : `PayMongo payment attempt failed via ${friendlyMethod}.`;
+      const ctx = (sessionId && sessionBranchContext.get(sessionId)) || {};
+      const metaBranchId = eventDataAttrs?.metadata?.branchId || ctx.branchId || null;
+      const resolvedBranchId = await resolveWebhookBranchId(metaBranchId);
+
+      const friendlyMethod = formatFriendlyPaymentMethod(sourceInfo);
+      const formattedAmount =
+        amountPhp > 0
+          ? `₱${amountPhp.toLocaleString("en-PH", { minimumFractionDigits: 2 })}`
+          : null;
+
+      let friendlyDescription = `PayMongo payment update received via ${friendlyMethod}.`;
+      if (isPaidEvent) {
+        friendlyDescription = formattedAmount
+          ? `PayMongo payment confirmed: ${formattedAmount} received via ${friendlyMethod}.`
+          : `PayMongo payment confirmed via ${friendlyMethod}.`;
+      } else if (eventType === "payment.failed") {
+        friendlyDescription = formattedAmount
+          ? `PayMongo payment attempt failed for ${formattedAmount} via ${friendlyMethod}.`
+          : `PayMongo payment attempt failed via ${friendlyMethod}.`;
+      }
+
+      auditEntry = await createAuditLog({
+        actor: null,
+        branchId: resolvedBranchId,
+        action: isPaidEvent ? "PAYMONGO_WEBHOOK_PAID" : "PAYMONGO_WEBHOOK_RECEIVED",
+        entityType: "PayMongoWebhook",
+        entityId: event.id || sessionId || null,
+        description: friendlyDescription,
+        metadata: {
+          eventId: event.id || null,
+          eventType,
+          livemode: Boolean(event.attributes?.livemode),
+          sessionId,
+          targetId: eventData?.id || null,
+          targetType: eventData?.type || null,
+          paymentMethod: String(sourceInfo).toUpperCase(),
+          amount: amountPhp,
+          currency: "PHP",
+          signaturePresent: Boolean(signatureHeader),
+          signatureVerified,
+          receivedAt: new Date().toISOString(),
+          referenceNumber: eventDataAttrs?.metadata?.referenceNumber || ctx.referenceNumber || null,
+        },
+        ipAddress:
+          (typeof req.headers["x-forwarded-for"] === "string"
+            ? req.headers["x-forwarded-for"].split(",")[0].trim()
+            : null) ||
+          req.ip ||
+          null,
+        userAgent: req.headers["user-agent"] || "PayMongo-Webhook",
+      });
     }
-
-    const auditEntry = await createAuditLog({
-      actor: null,
-      branchId: resolvedBranchId,
-      action: isPaidEvent ? "PAYMONGO_WEBHOOK_PAID" : "PAYMONGO_WEBHOOK_RECEIVED",
-      entityType: "PayMongoWebhook",
-      entityId: event.id || sessionId || null,
-      description: friendlyDescription,
-      metadata: {
-        eventId: event.id || null,
-        eventType,
-        livemode: Boolean(event.attributes?.livemode),
-        sessionId,
-        targetId: eventData?.id || null,
-        targetType: eventData?.type || null,
-        paymentMethod: String(sourceInfo).toUpperCase(),
-        amount: amountPhp,
-        currency: "PHP",
-        signaturePresent: Boolean(signatureHeader),
-        signatureVerified,
-        receivedAt: new Date().toISOString(),
-        referenceNumber: eventDataAttrs?.metadata?.referenceNumber || ctx.referenceNumber || null,
-      },
-      ipAddress:
-        (typeof req.headers["x-forwarded-for"] === "string"
-          ? req.headers["x-forwarded-for"].split(",")[0].trim()
-          : null) ||
-        req.ip ||
-        null,
-      userAgent: req.headers["user-agent"] || "PayMongo-Webhook",
-    });
 
     // PayMongo expects 200 OK to confirm receipt
     return res.status(200).json({
