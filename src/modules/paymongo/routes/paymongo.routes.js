@@ -15,5 +15,6 @@ router.post("/demo-confirm/:id", paymongoController.confirmDemoPayment);
 router.post("/checkout-session", protect, paymongoController.createCheckoutSession);
 router.get("/status/:id", protect, paymongoController.getPaymentStatus);
 router.post("/simulate/:id", protect, paymongoController.simulatePayment);
+router.get("/webhooks/logs", protect, paymongoController.getWebhookLogs);
 
 module.exports = router;

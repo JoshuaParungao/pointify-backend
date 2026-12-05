@@ -1,10 +1,28 @@
 const paymongoService = require("../services/paymongo.service");
 const logger = require("../../../utils/logger");
+const prisma = require("../../../config/prisma");
+const { createAuditLog } = require("../../../utils/auditLogger");
 
 /**
- * In-memory map for sandbox simulation fallback
+ * In-memory map for sandbox simulation fallback & session context tracking
  */
 const simulatedSessions = new Map();
+const sessionBranchContext = new Map();
+const recordedVerifiedSessions = new Set();
+
+async function resolveWebhookBranchId(preferredBranchId = null) {
+  if (preferredBranchId) return preferredBranchId;
+  try {
+    const firstBranch = await prisma.branch.findFirst({
+      where: { status: "ACTIVE" },
+      select: { id: true },
+      orderBy: { createdAt: "asc" },
+    });
+    return firstBranch?.id || null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * POST /api/v1/payments/paymongo/checkout-session
@@ -33,6 +51,8 @@ const createCheckoutSession = async (req, res, next) => {
       });
     }
 
+    const actorBranchId = req.user?.branchId || req.body?.branchId || null;
+
     const session = await paymongoService.createCheckoutSession({
       amount: numericAmount,
       description: description || `POSynctify Order ${referenceNumber || ""}`,
@@ -41,8 +61,22 @@ const createCheckoutSession = async (req, res, next) => {
       customerEmail,
       customerPhone,
       lineItems,
-      metadata,
+      metadata: {
+        ...(metadata && typeof metadata === "object" ? metadata : {}),
+        ...(actorBranchId ? { branchId: String(actorBranchId) } : {}),
+        ...(req.user?.id ? { actorId: String(req.user.id) } : {}),
+      },
     });
+
+    if (session?.sessionId) {
+      sessionBranchContext.set(session.sessionId, {
+        branchId: actorBranchId,
+        actorId: req.user?.id || null,
+        referenceNumber: referenceNumber || null,
+        customerName: customerName || "Walk-in Customer",
+        amount: numericAmount,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -93,6 +127,35 @@ const getPaymentStatus = async (req, res, next) => {
     }
 
     const statusData = await paymongoService.getCheckoutSessionStatus(sessionId);
+
+    if (statusData?.isPaid && !recordedVerifiedSessions.has(sessionId)) {
+      recordedVerifiedSessions.add(sessionId);
+      const ctx = sessionBranchContext.get(sessionId) || {};
+      const branchId = await resolveWebhookBranchId(ctx.branchId || req.user?.branchId || null);
+      const paidAmount = statusData.payments?.[0]?.amount || ctx.amount || 0;
+
+      await createAuditLog({
+        actor: req.user || null,
+        branchId,
+        action: "PAYMONGO_PAYMENT_VERIFIED",
+        entityType: "PayMongoPayment",
+        entityId: sessionId,
+        description: `Verified PayMongo checkout payment — ₱${Number(paidAmount).toLocaleString("en-PH", { minimumFractionDigits: 2 })} via ${statusData.paymentMethod || "PAYMONGO"} (Session: ${sessionId})`,
+        metadata: {
+          sessionId,
+          status: statusData.status,
+          paymentMethod: statusData.paymentMethod,
+          amount: paidAmount,
+          currency: "PHP",
+          payments: statusData.payments || [],
+          verifiedVia: "PAYMONGO_API_STATUS",
+          verifiedAt: new Date().toISOString(),
+        },
+        ipAddress: req.ip || null,
+        userAgent: req.headers["user-agent"] || null,
+      });
+    }
+
     return res.status(200).json({
       success: true,
       data: statusData,
@@ -271,18 +334,20 @@ function verifyPayMongoSignature(payloadString, signatureHeader, webhookSecret) 
 }
 
 /**
- * POST /api/v1/payments/paymongo/webhook
+ * POST /api/payments/paymongo/webhook
  * Authenticated webhook listener from PayMongo
- * Supports: checkout_session.payment.paid, payment.paid, link.payment.paid, qr.paid
+ * Supports: checkout_session.payment.paid, payment.paid, payment.failed, link.payment.paid, qr.paid
  */
 const handleWebhook = async (req, res, next) => {
   try {
     const signatureHeader = req.headers["paymongo-signature"] || req.headers["Paymongo-Signature"];
     const webhookSecret = process.env.PAYMONGO_WEBHOOK_SECRET;
+    let signatureVerified = null;
 
     if (webhookSecret && signatureHeader) {
       const rawPayload = JSON.stringify(req.body);
       const isValid = verifyPayMongoSignature(rawPayload, signatureHeader, webhookSecret);
+      signatureVerified = isValid;
       if (!isValid) {
         logger.warn("PayMongo Webhook Signature Mismatch Rejected", { signatureHeader });
         return res.status(401).json({ received: false, error: "Invalid signature" });
@@ -294,13 +359,15 @@ const handleWebhook = async (req, res, next) => {
       return res.status(400).json({ received: false, message: "Invalid webhook payload format." });
     }
 
-    const eventType = event.attributes?.type;
-    const eventData = event.attributes?.data;
+    const eventType = event.attributes?.type || "unknown";
+    const eventData = event.attributes?.data || {};
+    const eventDataAttrs = eventData?.attributes || {};
 
     logger.info("PayMongo Webhook Event Dispatched", {
       id: event.id,
       type: eventType,
       targetId: eventData?.id,
+      livemode: Boolean(event.attributes?.livemode),
     });
 
     const isPaidEvent = [
@@ -310,41 +377,129 @@ const handleWebhook = async (req, res, next) => {
       "qr.paid",
     ].includes(eventType);
 
-    if (isPaidEvent) {
-      const sessionId =
-        eventData?.attributes?.checkout_session_id ||
-        eventData?.attributes?.external_reference_number ||
-        eventData?.id;
+    const sessionId =
+      eventDataAttrs?.checkout_session_id ||
+      (eventData?.type === "checkout_session" ? eventData?.id : null) ||
+      eventDataAttrs?.external_reference_number ||
+      eventData?.id ||
+      null;
 
-      const sourceInfo =
-        eventData?.attributes?.source?.type ||
-        eventData?.attributes?.payment_method_type ||
-        "PAYMONGO";
+    const firstPayment = Array.isArray(eventDataAttrs?.payments) ? eventDataAttrs.payments[0] : null;
+    const sourceInfo =
+      eventDataAttrs?.source?.type ||
+      eventDataAttrs?.payment_method_type ||
+      firstPayment?.attributes?.source?.type ||
+      firstPayment?.attributes?.payment_method_type ||
+      "PAYMONGO";
 
-      if (sessionId) {
-        simulatedSessions.set(sessionId, {
-          sessionId,
-          status: "paid",
-          isPaid: true,
-          paymentMethod: String(sourceInfo).toUpperCase(),
-          paidAt: eventData?.attributes?.paid_at || Math.floor(Date.now() / 1000),
-          webhookConfirmed: true,
-          amount: (eventData?.attributes?.amount || 0) / 100,
-        });
+    const rawAmountCentavos =
+      eventDataAttrs?.amount ||
+      firstPayment?.attributes?.amount ||
+      (Array.isArray(eventDataAttrs?.line_items)
+        ? eventDataAttrs.line_items.reduce((sum, li) => sum + (Number(li.amount || 0) * Number(li.quantity || 1)), 0)
+        : 0);
+    const amountPhp = Number(rawAmountCentavos || 0) / 100;
 
-        logger.info("PayMongo Payment Confirmed via Webhook", {
-          sessionId,
-          source: sourceInfo,
-          amount: (eventData?.attributes?.amount || 0) / 100,
-        });
-      }
+    if (isPaidEvent && sessionId) {
+      simulatedSessions.set(sessionId, {
+        sessionId,
+        status: "paid",
+        isPaid: true,
+        paymentMethod: String(sourceInfo).toUpperCase(),
+        paidAt: eventDataAttrs?.paid_at || Math.floor(Date.now() / 1000),
+        webhookConfirmed: true,
+        amount: amountPhp,
+      });
+
+      logger.info("PayMongo Payment Confirmed via Webhook", {
+        eventId: event.id,
+        eventType,
+        sessionId,
+        source: sourceInfo,
+        amount: amountPhp,
+      });
     }
 
+    // Persist webhook evidence to AuditLog so it appears in POSynctify Audit Logs UI
+    const ctx = (sessionId && sessionBranchContext.get(sessionId)) || {};
+    const metaBranchId = eventDataAttrs?.metadata?.branchId || ctx.branchId || null;
+    const resolvedBranchId = await resolveWebhookBranchId(metaBranchId);
+
+    const auditEntry = await createAuditLog({
+      actor: null,
+      branchId: resolvedBranchId,
+      action: isPaidEvent ? "PAYMONGO_WEBHOOK_PAID" : "PAYMONGO_WEBHOOK_RECEIVED",
+      entityType: "PayMongoWebhook",
+      entityId: event.id || sessionId || null,
+      description: `Received PayMongo webhook (${eventType})${
+        amountPhp > 0
+          ? ` — ₱${amountPhp.toLocaleString("en-PH", { minimumFractionDigits: 2 })}`
+          : ""
+      } via ${String(sourceInfo).toUpperCase()}${sessionId ? ` [Session: ${sessionId}]` : ""}`,
+      metadata: {
+        eventId: event.id || null,
+        eventType,
+        livemode: Boolean(event.attributes?.livemode),
+        sessionId,
+        targetId: eventData?.id || null,
+        targetType: eventData?.type || null,
+        paymentMethod: String(sourceInfo).toUpperCase(),
+        amount: amountPhp,
+        currency: "PHP",
+        signaturePresent: Boolean(signatureHeader),
+        signatureVerified,
+        receivedAt: new Date().toISOString(),
+        referenceNumber: eventDataAttrs?.metadata?.referenceNumber || ctx.referenceNumber || null,
+      },
+      ipAddress:
+        (typeof req.headers["x-forwarded-for"] === "string"
+          ? req.headers["x-forwarded-for"].split(",")[0].trim()
+          : null) ||
+        req.ip ||
+        null,
+      userAgent: req.headers["user-agent"] || "PayMongo-Webhook",
+    });
+
     // PayMongo expects 200 OK to confirm receipt
-    return res.status(200).json({ received: true });
+    return res.status(200).json({
+      received: true,
+      eventId: event.id || null,
+      eventType,
+      auditLogId: auditEntry?.id || null,
+    });
   } catch (error) {
     logger.error("PayMongo Webhook handling error", { error: error.message });
     return res.status(200).json({ received: true });
+  }
+};
+
+/**
+ * GET /api/payments/paymongo/webhooks/logs
+ * Protected endpoint returning recent persisted PayMongo webhook events
+ */
+const getWebhookLogs = async (req, res) => {
+  try {
+    const limit = Math.min(Number(req.query?.limit || 25), 100);
+    const logs = await prisma.auditLog.findMany({
+      where: {
+        entityType: {
+          in: ["PayMongoWebhook", "PayMongoPayment"],
+        },
+      },
+      orderBy: { createdAt: "desc" },
+      take: limit,
+    });
+
+    return res.status(200).json({
+      success: true,
+      count: logs.length,
+      data: logs,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message || "Failed to retrieve PayMongo webhook logs.",
+    });
   }
 };
 
@@ -355,4 +510,5 @@ module.exports = {
   getDemoSession,
   confirmDemoPayment,
   handleWebhook,
+  getWebhookLogs,
 };
